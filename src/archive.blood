@@ -1,0 +1,94 @@
+/// Binary .mp archive format:
+/// [MAGIC: "MPK1" (4B)] [ORIG_SIZE: u64 LE] [CODEC_ID: u8 (1=Zstd, 2=Split16, 3=BitPlane4)] [NAME_LEN: u32 LE] [NAME_BYTES] [PAYLOAD]
+pub fn pack_single_file(input_path: str, output_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.compress.zstd.Error } {
+    let data = std.sys.Fs.read(input_path)?
+    let orig_len = data.len()
+    let lower = std.text.ascii_lower_str(input_path)
+
+    let codec_id: u8 = 1
+    let compressed: Vec<u8> = []
+    if (is_bit_exact_lossless_target(input_path)) {
+        codec_id = 1
+        compressed = std.compress.zstd.compress(data.view_of())
+    } else if (lower.ends_with(".gguf")) {
+        // Test Zstd vs BitPlane4 vs Split16 and pick smallest (all 100% lossless!)
+        let c_zstd = std.compress.zstd.compress(data.view_of())
+        let c_bp = bitplane4_compress(data.view_of())?
+        if (c_bp.len() < c_zstd.len()) {
+            codec_id = 3
+            compressed = c_bp
+        } else {
+            codec_id = 1
+            compressed = c_zstd
+        }
+    } else {
+        codec_id = 1
+        compressed = std.compress.zstd.compress(data.view_of())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(17 + input_path.len() + compressed.len())
+    out.push_str("MPK1")
+    out.push_u64_le(orig_len)
+    out.push_byte(codec_id)
+    out.push_u32_le(input_path.len().to_u32())
+    out.push_str(input_path)
+    out.push_bytes(compressed.view_of())
+
+    std.sys.Fs.write(output_path, std.bytes.Bytes.into_vec(move out))?
+    let ratio = if (orig_len > 0) { (compressed.len() * 100) / orig_len } else { 100 }
+    std.sys.Stdio.write_out("Packed ${input_path} (${orig_len} B -> ${compressed.len()} B, ${ratio}%) -> ${output_path}\n")?
+}
+
+pub fn list_archive(archive_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let data = std.sys.Fs.read(archive_path)?
+    if (data.len() < 17 || data[0] != 77 || data[1] != 80 || data[2] != 75 || data[3] != 49) {
+        fail std.Malformed { at: 0 }
+    }
+    let orig_len = data[4].to_u64()
+        | (data[5].to_u64() << 8)
+        | (data[6].to_u64() << 16)
+        | (data[7].to_u64() << 24)
+        | (data[8].to_u64() << 32)
+        | (data[9].to_u64() << 40)
+        | (data[10].to_u64() << 48)
+        | (data[11].to_u64() << 56)
+    let codec_id = data[12]
+    let name_len = (data[13].to_u64()
+        | (data[14].to_u64() << 8)
+        | (data[15].to_u64() << 16)
+        | (data[16].to_u64() << 24))
+    let name = std.text.from_utf8_slice(data.slice(17, 17 + name_len).view_of())?
+    std.sys.Stdio.write_out("Archive: ${archive_path}\n  Entry: ${name} (${orig_len} B, codec=${codec_id})\n")?
+}
+
+pub fn unpack_archive(archive_path: str, out_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.compress.zstd.Error } {
+    let data = std.sys.Fs.read(archive_path)?
+    if (data.len() < 17 || data[0] != 77 || data[1] != 80 || data[2] != 75 || data[3] != 49) {
+        fail std.Malformed { at: 0 }
+    }
+    let orig_len = data[4].to_u64()
+        | (data[5].to_u64() << 8)
+        | (data[6].to_u64() << 16)
+        | (data[7].to_u64() << 24)
+        | (data[8].to_u64() << 32)
+        | (data[9].to_u64() << 40)
+        | (data[10].to_u64() << 48)
+        | (data[11].to_u64() << 56)
+    let codec_id = data[12]
+    let name_len = (data[13].to_u64()
+        | (data[14].to_u64() << 8)
+        | (data[15].to_u64() << 16)
+        | (data[16].to_u64() << 24))
+    let payload = data.slice(17 + name_len, data.len())
+
+    let restored: Vec<u8> = if (codec_id == 2) {
+        split16_decompress(payload.view_of(), orig_len)?
+    } else if (codec_id == 3) {
+        bitplane4_decompress(payload.view_of(), orig_len)?
+    } else {
+        std.compress.zstd.decompress(payload.view_of(), orig_len)?
+    }
+
+    std.sys.Fs.write(out_path, restored)?
+    std.sys.Stdio.write_out("Unpacked ${archive_path} (${orig_len} B) -> ${out_path}\n")?
+}

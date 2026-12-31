@@ -1,0 +1,142 @@
+/// Returns true if a file must remain 100% bit-exact lossless (containers and companion files).
+pub fn is_bit_exact_lossless_target(rel_path: str) -> bool {
+    let p = std.text.ascii_lower_str(rel_path)
+    p.ends_with(".mtok")
+        || p.ends_with(".json")
+        || p.ends_with(".txt")
+        || p.ends_with(".md")
+        || p.ends_with(".yaml")
+        || p.ends_with(".yml")
+        || p.ends_with(".task")
+        || p.ends_with(".litertlm")
+        || p.ends_with(".mnn")
+        || p.ends_with(".zip")
+        || p.ends_with(".weight")
+        || p.ends_with(".weights")
+        || p.ends_with(".model")
+        || p.ends_with(".proto")
+}
+
+/// Split16: separates even (low/mantissa) and odd (high/exponent) bytes, then Zstd-compresses.
+pub fn split16_compress(data: [u8]) -> Vec<u8> fails { std.compress.zstd.Error } {
+    let n = data.len()
+    let pairs = n / 2
+    let hi = std.bytes.Bytes.with_capacity(pairs)
+    let lo = std.bytes.Bytes.with_capacity(pairs + (n % 2))
+    let i: u64 = 0
+    while (i < pairs) {
+        lo.push_byte(data[i * 2])
+        hi.push_byte(data[i * 2 + 1])
+        i += 1
+    }
+    if (n % 2 == 1) {
+        lo.push_byte(data[n - 1])
+    }
+    let combined = std.bytes.Bytes.with_capacity(n)
+    combined.push_bytes(hi.view_of())
+    combined.push_bytes(lo.view_of())
+    std.compress.zstd.compress(combined.view_of())
+}
+
+/// Exact inverse of split16_compress.
+pub fn split16_decompress(payload: [u8], orig_len: u64) -> Vec<u8> fails { std.compress.zstd.Error, std.Malformed } {
+    let combined = std.compress.zstd.decompress(payload, orig_len)?
+    if (combined.len() != orig_len) {
+        fail std.Malformed { at: 0 }
+    }
+    let pairs = orig_len / 2
+    let out = std.bytes.Bytes.with_capacity(orig_len)
+    let i: u64 = 0
+    while (i < pairs) {
+        out.push_byte(combined[pairs + i])
+        out.push_byte(combined[i])
+        i += 1
+    }
+    if (orig_len % 2 == 1) {
+        out.push_byte(combined[orig_len - 1])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decompose 4-bit nibbles into 4 bit-planes (MSB/Sign separated from LSB) and Zstd-compress.
+pub fn bitplane4_compress(data: [u8]) -> Vec<u8> fails { std.compress.zstd.Error } {
+    let num_nibbles = data.len() * 2
+    let plane_bytes = (num_nibbles + 7) / 8
+    let planes = Vec.filled<u8>(plane_bytes * 4, 0)
+    let idx: u64 = 0
+    for b in data {
+        let n0 = b & 15
+        let n1 = (b >> 4) & 15
+        for nib in [n0, n1] {
+            let byte_idx = idx >> 3
+            let bit_pos = (idx & 7).to_u8()
+            let bit: u64 = 0
+            while (bit < 4) {
+                if (((nib >> bit.to_u8()) & 1) != 0) {
+                    let pos = bit * plane_bytes + byte_idx
+                    planes[pos] = planes[pos] | (1 << bit_pos)
+                }
+                bit += 1
+            }
+            idx += 1
+        }
+    }
+    std.compress.zstd.compress(planes.view_of())
+}
+
+/// Exact inverse of bitplane4_compress.
+pub fn bitplane4_decompress(payload: [u8], orig_len: u64) -> Vec<u8> fails { std.compress.zstd.Error, std.Malformed } {
+    let num_nibbles = orig_len * 2
+    let plane_bytes = (num_nibbles + 7) / 8
+    let planes = std.compress.zstd.decompress(payload, plane_bytes * 4)?
+    if (planes.len() != plane_bytes * 4) {
+        fail std.Malformed { at: 0 }
+    }
+    let out = std.bytes.Bytes.with_capacity(orig_len)
+    let i: u64 = 0
+    while (i < orig_len) {
+        let idx0 = i * 2
+        let idx1 = i * 2 + 1
+        let nib0: u8 = 0
+        let nib1: u8 = 0
+        let bit: u64 = 0
+        while (bit < 4) {
+            let p0 = planes[bit * plane_bytes + (idx0 >> 3)]
+            if (((p0 >> (idx0 & 7).to_u8()) & 1) != 0) {
+                nib0 = nib0 | (1 << bit.to_u8())
+            }
+            let p1 = planes[bit * plane_bytes + (idx1 >> 3)]
+            if (((p1 >> (idx1 & 7).to_u8()) & 1) != 0) {
+                nib1 = nib1 | (1 << bit.to_u8())
+            }
+            bit += 1
+        }
+        out.push_byte((nib0 & 15) | ((nib1 & 15) << 4))
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "codecs roundtrip" {
+    let sample = std.bytes.Bytes.with_capacity(512)
+    let i: u64 = 0
+    while (i < 512) {
+        sample.push_byte(((i * 37) % 256).to_u8())
+        i += 1
+    }
+    let orig = std.bytes.Bytes.into_vec(move sample)
+
+    let s16 = split16_compress(orig.view_of())?
+    let s16_dec = split16_decompress(s16.view_of(), orig.len())?
+    assert(s16_dec.len() == orig.len())
+    assert(s16_dec[0] == orig[0] && s16_dec[511] == orig[511])
+
+    let bp = bitplane4_compress(orig.view_of())?
+    let bp_dec = bitplane4_decompress(bp.view_of(), orig.len())?
+    assert(bp_dec.len() == orig.len())
+    assert(bp_dec[0] == orig[0] && bp_dec[511] == orig[511])
+
+    assert(is_bit_exact_lossless_target("Llama-3.2/tokenizer.mtok"))
+    assert(is_bit_exact_lossless_target("model.task"))
+    assert(!is_bit_exact_lossless_target("model.gguf"))
+}

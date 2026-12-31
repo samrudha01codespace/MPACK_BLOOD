@@ -1,0 +1,30 @@
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.compress.zstd.Error, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() < 2) {
+            std.sys.Stdio.write_out("mpack_blood — Tensor-Aware ModelPack CLI (Blood)\nUsage:\n  mpack_blood inspect <package>\n  mpack_blood pack <input> <output.mp>\n  mpack_blood list <archive.mp>\n  mpack_blood unpack <archive.mp> <output>\n")?
+            return 0
+        }
+
+        let cmd = args[0]
+        if (cmd == "inspect") {
+            let manifest = inspect_path(args[1])?
+            let json = std.json.encode(manifest)
+            let pretty = std.json.format_pretty(json)?
+            std.sys.Stdio.write_out("${pretty}\n")?
+            return 0
+        } else if (cmd == "pack" && args.len() >= 3) {
+            pack_single_file(args[1], args[2])?
+            return 0
+        } else if (cmd == "list") {
+            list_archive(args[1])?
+            return 0
+        } else if (cmd == "unpack" && args.len() >= 3) {
+            unpack_archive(args[1], args[2])?
+            return 0
+        }
+
+        std.sys.Stdio.write_out("Unknown command or missing arguments.\n")?
+        1
+    }
+}
