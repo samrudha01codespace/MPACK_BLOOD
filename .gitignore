@@ -1,9 +1,3 @@
+mpack_blood
+*.mp
 .blood/
-*.exe
-*.dll
-*.pdb
-*.lib
-*.exp
-*.o
-*.obj
-/mpack_blood
